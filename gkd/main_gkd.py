@@ -193,12 +193,18 @@ class TaskRunner:
 
         from verl.trainer.main_ppo import create_rl_sampler
         from verl.utils.dataset.rl_dataset import RLHFDataset, collate_fn
+        from verl.utils.import_utils import load_extern_object
 
         # Create training and validation datasets.
-        train_dataset = RLHFDataset(config.data.train_files, tokenizer, config.data, None)
+        if config.data.get("custom_cls", None) and config.data.custom_cls.get("path", None):
+             DatasetCls = load_extern_object(config.data.custom_cls.path, config.data.custom_cls.name)
+        else:
+             DatasetCls = RLHFDataset
+
+        train_dataset = DatasetCls(config.data.train_files, tokenizer, config.data, None)
 
         if config.data.val_files:
-            val_dataset = RLHFDataset(config.data.val_files, tokenizer, config.data, None)
+            val_dataset = DatasetCls(config.data.val_files, tokenizer, config.data, None)
         else:
             val_dataset = None
 

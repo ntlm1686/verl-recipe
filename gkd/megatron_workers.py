@@ -27,7 +27,7 @@ from megatron.core import parallel_state as mpu
 from megatron.core.distributed import finalize_model_grads
 from megatron.core.optimizer import DistributedOptimizer
 from megatron.core.pipeline_parallel import get_forward_backward_func
-from megatron_kl_loss import vocab_parallel_kl_divergence
+from .megatron_kl_loss import vocab_parallel_kl_divergence
 from omegaconf import DictConfig, OmegaConf
 from torch import nn
 
@@ -214,7 +214,9 @@ class OnPolicyDistillActor:
         #     group=mpu.get_pipeline_model_parallel_group(),
         # )
         # split into micro-batches
+        data.batch.unlock_()
         data.batch["attention_mask"] = data.batch["attention_mask"].to(bool)
+        data.batch.lock_()
 
         indices = None
         if use_dynamic_bsz:
@@ -250,6 +252,7 @@ class OnPolicyDistillActor:
                     teacher_topk_indices.append(curr_idx_micro_batch)
 
                 for i, mb in enumerate(micro_batches):
+                    mb.unlock_()
                     responses = mb["responses"]
                     response_length = responses.size(1)
                     calc_kl_mask = mb["attention_mask"].clone()
@@ -258,6 +261,7 @@ class OnPolicyDistillActor:
                     mb["kl_losses"] = torch.zeros_like(calc_kl_mask, dtype=torch.float32)
                     mb["teacher_topk_logps"] = teacher_topk_logps[i].pin_memory()
                     mb["teacher_topk_indices"] = teacher_topk_indices[i].pin_memory()
+                    mb.lock_()
         else:
             assert micro_batch_size is not None, (
                 "micro_batch_size is needed to be passed in when not using dynamic batch size"
@@ -269,6 +273,7 @@ class OnPolicyDistillActor:
                 teacher_topk_logps = np.array_split(data.non_tensor_batch["teacher_topk_logps"], len(micro_batches))
                 teacher_topk_indices = np.array_split(data.non_tensor_batch["teacher_topk_indices"], len(micro_batches))
                 for i, mb in enumerate(micro_batches):
+                    mb.unlock_()
                     responses = mb["responses"]
                     response_length = responses.size(1)
                     calc_kl_mask = mb["attention_mask"].clone()
@@ -277,6 +282,7 @@ class OnPolicyDistillActor:
                     mb["kl_losses"] = torch.zeros_like(calc_kl_mask, dtype=torch.float32)
                     mb["teacher_topk_logps"] = torch.tensor(teacher_topk_logps[i]).pin_memory()
                     mb["teacher_topk_indices"] = torch.tensor(teacher_topk_indices[i]).pin_memory()
+                    mb.lock_()
 
         # compute input shapes for pp stages
         n_micro_batch = len(micro_batches)
@@ -458,7 +464,7 @@ class MegatronOnPolicyDistillActorWorker(ActorRolloutRefWorker):
             generator = self.bridge.export_weights(self.actor.actor_module)
         else:
             # from verl.utils.megatron_utils import per_tensor_generator
-            from megatron_utils import per_tensor_generator
+            from .megatron_utils import per_tensor_generator
 
             from verl.models.mcore import get_mcore_weight_converter
 
@@ -613,7 +619,151 @@ class MegatronOnPolicyDistillActorWorker(ActorRolloutRefWorker):
         return ret
 
 
+from vllm import LLM, SamplingParams
+from vllm.inputs import TokensPrompt
+from verl.workers.rollout.base import BaseRollout, get_rollout_class
+from verl.utils.config import omega_conf_to_dataclass
+from torch.distributed.device_mesh import init_device_mesh
+from verl.workers.config import HFModelConfig, RolloutConfig
+from tensordict import TensorDict
+
+class VLLMRollout(BaseRollout):
+    def __init__(self, config, model_config, device_mesh, model_path, trust_remote_code=False):
+        super().__init__(config, model_config, device_mesh)
+        self.inference_engine = LLM(
+            model=model_path,
+            tensor_parallel_size=config.tensor_model_parallel_size,
+            trust_remote_code=trust_remote_code,
+            dtype=config.dtype,
+            gpu_memory_utilization=config.gpu_memory_utilization,
+            enforce_eager=config.enforce_eager,
+            swap_space=float(config.engine_kwargs.get('vllm', {}).get('swap_space') or 4),
+        )
+        self.pad_token_id = self.inference_engine.get_tokenizer().pad_token_id
+        if self.pad_token_id is None:
+            self.pad_token_id = self.inference_engine.get_tokenizer().eos_token_id
+
+    def generate_sequences(self, prompts: DataProto):
+        input_ids = prompts.batch['input_ids']
+        input_ids_list = input_ids.tolist()
+        
+        sampling_params = SamplingParams(
+            temperature=self.config.temperature,
+            top_p=self.config.top_p,
+            top_k=self.config.top_k,
+            max_tokens=self.config.response_length,
+            ignore_eos=self.config.ignore_eos,
+        )
+        
+        prompts_obj = [TokensPrompt(prompt_token_ids=ids) for ids in input_ids_list]
+
+        outputs = self.inference_engine.generate(
+            prompts=prompts_obj,
+            sampling_params=sampling_params,
+            use_tqdm=False
+        )
+        
+        batch_size = len(outputs)
+        responses = []
+        for output in outputs:
+            responses.append(torch.tensor(output.outputs[0].token_ids, dtype=torch.long))
+            
+        response_tensor = torch.nn.utils.rnn.pad_sequence(
+            responses, batch_first=True, padding_value=self.pad_token_id
+        )
+        
+        # Determine max length
+        # max_len = input_ids.shape[1] + response_tensor.shape[1]
+        
+        # Pad input_ids if necessary (though usually they are same length in batch)
+        # Assuming input_ids are left-padded or consistent.
+        
+        sequences = torch.cat([input_ids.to(response_tensor.device), response_tensor], dim=1)
+        
+        attention_mask = (sequences != self.pad_token_id).long()
+        
+        # Compute position_ids
+        if 'position_ids' in prompts.batch:
+            prompt_position_ids = prompts.batch['position_ids']
+        else:
+            prompt_position_ids = torch.arange(input_ids.shape[1], device=input_ids.device).expand(input_ids.shape[0], -1)
+
+        last_positions = prompt_position_ids[:, -1] # (B,)
+        response_len = response_tensor.shape[1]
+        response_pos_range = torch.arange(1, response_len + 1, device=response_tensor.device).expand(batch_size, -1)
+        response_position_ids = last_positions.unsqueeze(1).to(response_tensor.device) + response_pos_range
+        
+        position_ids = torch.cat([prompt_position_ids.to(response_tensor.device), response_position_ids], dim=1)
+
+        batch = TensorDict(
+            {
+                "prompts": input_ids,
+                "responses": response_tensor,
+                "input_ids": sequences,
+                "sequences": sequences,
+                "attention_mask": attention_mask,
+                "position_ids": position_ids,
+            },
+            batch_size=batch_size
+        )
+        return DataProto(batch=batch)
+
+    async def resume(self, tags): pass
+    async def update_weights(self, weights, **kwargs): pass
+    async def release(self): pass
+
+
 class MegatronOnPolicyDistillRolloutWorker(ActorRolloutRefWorker):
+    def _build_rollout(self, trust_remote_code=False):
+        # 1. parse rollout and huggingface model config
+        rollout_config: RolloutConfig = omega_conf_to_dataclass(self.config.rollout)
+
+        # Convert megatron lora config to HFModelConfig
+        model_config_dict = OmegaConf.to_container(self.config.model)
+        model_config_dict.pop("lora", None)
+
+        model_config: HFModelConfig = omega_conf_to_dataclass(
+            OmegaConf.create(model_config_dict), dataclass_type=HFModelConfig
+        )
+
+        # 2. build rollout device mesh
+        infer_tp = self.config.rollout.tensor_model_parallel_size * self.config.rollout.data_parallel_size
+        infer_pp = self.config.rollout.pipeline_model_parallel_size
+        infer_world_size = infer_tp * infer_pp
+        dp = self.world_size // infer_world_size
+        assert self.world_size % infer_world_size == 0, (
+            f"rollout world_size: {self.world_size} is not divisible by infer_world_size: {infer_world_size}"
+        )
+        rollout_device_mesh = init_device_mesh(
+            get_device_name(), mesh_shape=(dp, infer_tp, infer_pp), mesh_dim_names=["dp", "infer_tp", "infer_pp"]
+        )
+
+        is_collect = (
+            rollout_device_mesh["infer_tp"].get_local_rank() == 0
+            and rollout_device_mesh["infer_pp"].get_local_rank() == 0
+        )
+        self._register_dispatch_collect_info(
+            "rollout", dp_rank=rollout_device_mesh["dp"].get_local_rank(), is_collect=is_collect
+        )
+
+        # 3. init trainer and rollout random states
+        self.torch_random_states = get_torch_device().get_rng_state()
+        gen_dp_rank = rollout_device_mesh["dp"].get_local_rank()
+        get_torch_device().manual_seed(gen_dp_rank + 1000)
+        self.gen_random_states = get_torch_device().get_rng_state()
+        get_torch_device().set_rng_state(self.torch_random_states)
+
+        # 4. build rollout model
+        log_gpu_memory_usage(f"Before building {self.config.rollout.name} rollout", logger=logger)
+        
+        if rollout_config.name == 'vllm':
+             self.rollout = VLLMRollout(rollout_config, model_config, rollout_device_mesh, 
+                                        model_path=self.config.model.path, 
+                                        trust_remote_code=trust_remote_code)
+        else:
+             self.rollout = get_rollout_class(rollout_config.name, rollout_config.mode)(
+                config=rollout_config, model_config=model_config, device_mesh=rollout_device_mesh
+            )
     """
     Rollout-only worker: owns the inference engine (vLLM/SGlang, or Megatron forward) and generates sequences.
     """
