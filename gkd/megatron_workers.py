@@ -668,9 +668,18 @@ class VLLMRollout(BaseRollout):
         for output in outputs:
             responses.append(torch.tensor(output.outputs[0].token_ids, dtype=torch.long))
             
-        response_tensor = torch.nn.utils.rnn.pad_sequence(
-            responses, batch_first=True, padding_value=self.pad_token_id
-        )
+        # Pad to fixed length self.config.response_length
+        max_response_len = self.config.response_length
+        padded_responses = []
+        for resp in responses:
+            if len(resp) < max_response_len:
+                pad_len = max_response_len - len(resp)
+                resp = torch.cat([resp, torch.full((pad_len,), self.pad_token_id, dtype=resp.dtype)])
+            elif len(resp) > max_response_len:
+                resp = resp[:max_response_len]
+            padded_responses.append(resp)
+        
+        response_tensor = torch.stack(padded_responses)
         
         # Determine max length
         # max_len = input_ids.shape[1] + response_tensor.shape[1]
@@ -678,7 +687,7 @@ class VLLMRollout(BaseRollout):
         # Pad input_ids if necessary (though usually they are same length in batch)
         # Assuming input_ids are left-padded or consistent.
         
-        sequences = torch.cat([input_ids.to(response_tensor.device), response_tensor], dim=1)
+        sequences = torch.cat([input_ids.to(response_tensor.device), response_tensor.to(response_tensor.device)], dim=1)
         
         attention_mask = (sequences != self.pad_token_id).long()
         
