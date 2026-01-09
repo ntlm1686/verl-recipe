@@ -208,6 +208,25 @@ class TaskRunner:
         else:
             val_dataset = None
 
+        # Auto-calculate total_training_steps if not set
+        if config.trainer.total_training_steps is None or config.trainer.total_training_steps < 0:
+            total_samples = len(train_dataset)
+            global_batch_size = config.data.train_batch_size
+            epochs = config.trainer.total_epochs
+            # Estimate steps
+            calculated_steps = (total_samples // global_batch_size) * epochs
+            # Handle potential remainder? Usually dataloader drops last or not.
+            # Assuming floor is safer for decay steps (decay finishes slightly early)
+            if calculated_steps == 0: calculated_steps = 1 # Avoid 0
+            
+            print(f"Auto-calculated total_training_steps: {calculated_steps} (Samples: {total_samples}, Batch: {global_batch_size}, Epochs: {epochs})")
+            
+            config.trainer.total_training_steps = calculated_steps
+            
+            # Ensure lr_decay_steps is set for Megatron
+            if config.actor_rollout_ref.actor.optim.get("lr_decay_steps", None) is None:
+                 config.actor_rollout_ref.actor.optim.lr_decay_steps = calculated_steps
+
         train_sampler = create_rl_sampler(config.data, train_dataset)
 
         # Initialize the PPO trainer.
